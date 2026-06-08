@@ -1,0 +1,197 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-textgen}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-textgen_password}
+      POSTGRES_DB: ${POSTGRES_DB:-textgen}
+    volumes:
+      # Управление постоянством данных
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - backend_net
+    healthcheck:
+      # Compose Healthcheck
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-textgen} -d ${POSTGRES_DB:-textgen}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      # Управление постоянством данных
+      - redis_data:/data
+    networks:
+      - backend_net
+    healthcheck:
+      # Compose Healthcheck
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  api:
+    build:
+      context: ./api
+    environment:
+      PROJECT_NAME: ${PROJECT_NAME:-GENERATOR_3000}
+      ENVIRONMENT: ${ENVIRONMENT:-local}
+      DATABASE_URL: ${DATABASE_URL:-postgresql+asyncpg://textgen:textgen_password@postgres:5432/textgen}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      CELERY_BROKER_URL: ${CELERY_BROKER_URL:-redis://redis:6379/1}
+      CELERY_RESULT_BACKEND: ${CELERY_RESULT_BACKEND:-redis://redis:6379/2}
+      MODEL_PROVIDER: ${MODEL_PROVIDER:-hf_local}
+      MODEL_NAME: ${MODEL_NAME:-sshleifer/tiny-gpt2}
+      MODEL_CACHE_DIR: /models
+      MODEL_INFERENCE_TIMEOUT_SECONDS: ${MODEL_INFERENCE_TIMEOUT_SECONDS:-30}
+      MODEL_MAX_NEW_TOKENS: ${MODEL_MAX_NEW_TOKENS:-128}
+      MODEL_BATCH_SIZE: ${MODEL_BATCH_SIZE:-1}
+      MODEL_USE_QUANTIZATION: ${MODEL_USE_QUANTIZATION:-true}
+    volumes:
+      # Управление постоянством данных
+      - model_cache:/models
+    networks:
+      # Разделение сетей
+      - frontend_net
+      - backend_net
+    depends_on:
+      # Порядок запуска
+      # Умный depends_on
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      # Compose Healthcheck
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5)\""]
+      interval: 20s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+
+  celery_worker:
+    build:
+      context: ./api
+    command: ["celery", "-A", "app.tasks.celery_app.celery_app", "worker", "--loglevel=INFO", "--concurrency=1"]
+    environment:
+      PROJECT_NAME: ${PROJECT_NAME:-GENERATOR_3000}
+      ENVIRONMENT: ${ENVIRONMENT:-local}
+      DATABASE_URL: ${DATABASE_URL:-postgresql+asyncpg://textgen:textgen_password@postgres:5432/textgen}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      CELERY_BROKER_URL: ${CELERY_BROKER_URL:-redis://redis:6379/1}
+      CELERY_RESULT_BACKEND: ${CELERY_RESULT_BACKEND:-redis://redis:6379/2}
+      MODEL_PROVIDER: ${MODEL_PROVIDER:-hf_local}
+      MODEL_NAME: ${MODEL_NAME:-sshleifer/tiny-gpt2}
+      MODEL_CACHE_DIR: /models
+      MODEL_INFERENCE_TIMEOUT_SECONDS: ${MODEL_INFERENCE_TIMEOUT_SECONDS:-30}
+      MODEL_MAX_NEW_TOKENS: ${MODEL_MAX_NEW_TOKENS:-128}
+      MODEL_BATCH_SIZE: ${MODEL_BATCH_SIZE:-1}
+      MODEL_USE_QUANTIZATION: ${MODEL_USE_QUANTIZATION:-true}
+    volumes:
+      # Управление постоянством данных
+      - model_cache:/models
+    networks:
+      # Разделение сетей
+      - backend_net
+    depends_on:
+      # Порядок запуска
+      # Умный depends_on
+      redis:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      api:
+        condition: service_healthy
+    deploy:
+      # Горизонтальное масштабирование
+      replicas: 2
+
+  ui:
+    build:
+      context: ./ui
+    environment:
+      API_BASE_URL: ${API_BASE_URL:-http://api:8000}
+    networks:
+      # Разделение сетей
+      - frontend_net
+    depends_on:
+      # Порядок запуска
+      # Умный depends_on
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8501/_stcore/health', timeout=5)\""]
+      interval: 20s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+
+  nginx:
+    image: nginx:1.27-alpine
+    ports:
+      - "${NGINX_PORT:-80}:80"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+    networks:
+      # Разделение сетей
+      - frontend_net
+    depends_on:
+      # Порядок запуска
+      # Умный depends_on
+      api:
+        condition: service_healthy
+      ui:
+        condition: service_healthy
+
+  prometheus:
+    image: prom/prometheus:v2.53.0
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+    volumes:
+      # Grafana и Prometheus
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "${PROMETHEUS_PORT:-9090}:9090"
+    networks:
+      - frontend_net
+    depends_on:
+      # Умный depends_on
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://127.0.0.1:9090/-/healthy"]
+      interval: 20s
+      timeout: 10s
+      retries: 5
+
+  grafana:
+    image: grafana/grafana:11.1.0
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+    volumes:
+      # Grafana и Prometheus
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/textgen-dashboard.json:/var/lib/grafana/dashboards/textgen-dashboard.json:ro
+    ports:
+      - "${GRAFANA_PORT:-3000}:3000"
+    networks:
+      - frontend_net
+    depends_on:
+      # Умный depends_on
+      prometheus:
+        condition: service_healthy
+
+volumes:
+  postgres_data:
+  redis_data:
+  model_cache:
+
+networks:
+  # Разделение сетей
+  frontend_net:
+    driver: bridge
+  backend_net:
+    driver: bridge

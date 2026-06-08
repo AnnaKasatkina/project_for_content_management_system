@@ -1,0 +1,1 @@
+"""FastAPI text generation service."""
